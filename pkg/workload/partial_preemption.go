@@ -17,6 +17,7 @@ limitations under the License.
 package workload
 
 import (
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -26,8 +27,9 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/api"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
+	"sigs.k8s.io/kueue/pkg/util/tas"
 )
 
 // IsPartialPreemptionJob reports the cheap eligibility gate for partial preemption:
@@ -40,8 +42,18 @@ func IsPartialPreemptionJob(wl *kueue.Workload) bool {
 }
 
 // PartialPreemptionPodSet returns the single PodSet that can be shrunk.
+//
+// In Alpha, two kinds of Workloads are evicted whole:
+//   - a Workload with the MultiKueue origin label, which MultiKueue dispatched
+//     to a worker cluster: the manager cannot learn about a partial release on
+//     the worker yet;
+//   - with waitForPodsReady enabled, a Workload that has not reached PodsReady
+//     for the first time. Only the first time matters: a Workload that was
+//     ready before (PodsReady is True, or False with the WaitForRecovery reason)
+//     stays shrinkable. A Workload without the PodsReady condition, where
+//     readiness is not tracked, stays shrinkable too.
 func PartialPreemptionPodSet(wl *kueue.Workload, requests []PodSetResources) (kueue.PodSetReference, bool) {
-	if !IsPartialPreemptionJob(wl) || workloadevict.IsEvicted(wl) {
+	if !IsPartialPreemptionJob(wl) || IsEvicted(wl) || isMultiKueueWorker(wl) || !hasReachedPodsReady(wl) {
 		return "", false
 	}
 
@@ -56,13 +68,44 @@ func PartialPreemptionPodSet(wl *kueue.Workload, requests []PodSetResources) (ku
 			if psr.Name != ps.Name || psr.Count <= *ps.PartialPreemption.MinRetainedCount {
 				continue
 			}
-			if psr.TopologyRequest != nil || shrinkablePodSet != "" {
+			if psr.TopologyRequest != nil && !canShrinkTopology(ps) || shrinkablePodSet != "" {
 				return "", false
 			}
 			shrinkablePodSet = ps.Name
 		}
 	}
 	return shrinkablePodSet, shrinkablePodSet != ""
+}
+
+func isMultiKueueWorker(wl *kueue.Workload) bool {
+	_, found := wl.Labels[kueue.MultiKueueOriginLabel]
+	return found
+}
+
+func hasReachedPodsReady(wl *kueue.Workload) bool {
+	cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
+	return cond == nil ||
+		cond.Status == metav1.ConditionTrue ||
+		cond.Reason == kueue.WorkloadWaitForRecovery
+}
+
+// canShrinkTopology reports whether partial preemption can shrink a PodSet with a topology
+// assignment. The topology ungater releases the domains of the Pods that leave, as it does for
+// an elastic scale-down, but not for Pods placed in slices.
+func canShrinkTopology(ps *kueue.PodSet) bool {
+	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) &&
+		!slices.ContainsFunc(tas.PodSetSliceRequiredTopologyConstraints(ps.TopologyRequest),
+			func(c kueue.PodsetSliceRequiredTopologyConstraint) bool { return c.Size > 1 })
+}
+
+// ReleasePodSetQuota lowers the admitted count of psa to count and scales its resource usage
+// with it.
+func ReleasePodSetQuota(psa *kueue.PodSetAssignment, count int32) {
+	req := resources.NewRequestsFromResourceList(psa.ResourceUsage)
+	req.Divide(int64(ptr.Deref(psa.Count, count)))
+	req.Mul(int64(count))
+	psa.ResourceUsage = req.ToResourceList(resources.NewResourceFormatter())
+	psa.Count = new(count)
 }
 
 // HasPendingPreemptionRetainedCount reports whether any admitted PodSet still has an in-flight

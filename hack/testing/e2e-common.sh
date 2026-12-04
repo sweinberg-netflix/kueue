@@ -728,13 +728,15 @@ function prepare_kueue_image {
 }
 
 function prepare_docker_images {
-    e2e_docker_pull_if_needed "$E2E_TEST_AGNHOST_IMAGE_OLD_WITH_SHA"
+    if [[ ${E2E_TARGET_FOLDER:-} != multikueue/* ]]; then
+        e2e_docker_pull_if_needed "$E2E_TEST_AGNHOST_IMAGE_OLD_WITH_SHA"
+        docker tag "$E2E_TEST_AGNHOST_IMAGE_OLD_WITH_SHA" "$E2E_TEST_AGNHOST_IMAGE_OLD"
+    fi
     e2e_docker_pull_if_needed "$E2E_TEST_AGNHOST_IMAGE_WITH_SHA"
 
     # We can load image by a digest but we cannot reference it by the digest that we pulled.
     # For more information https://github.com/kubernetes-sigs/kind/issues/2394#issuecomment-888713831.
     # Manually create tag for image with digest which is already pulled
-    docker tag "$E2E_TEST_AGNHOST_IMAGE_OLD_WITH_SHA" "$E2E_TEST_AGNHOST_IMAGE_OLD"
     docker tag "$E2E_TEST_AGNHOST_IMAGE_WITH_SHA" "$E2E_TEST_AGNHOST_IMAGE"
 
     prepare_kueue_image
@@ -803,7 +805,9 @@ function cluster_kind_load_kueue_image {
 # $1 cluster
 function cluster_kind_load {
     local cluster="$1"
-    cluster_kind_load_image "$cluster" "${E2E_TEST_AGNHOST_IMAGE_OLD}"
+    if [[ ${E2E_TARGET_FOLDER:-} != multikueue/* ]]; then
+        cluster_kind_load_image "$cluster" "${E2E_TEST_AGNHOST_IMAGE_OLD}"
+    fi
     cluster_kind_load_image "$cluster" "${E2E_TEST_AGNHOST_IMAGE}"
 
     cluster_kind_load_kueue_image "$cluster"
@@ -1028,14 +1032,6 @@ function cluster_kueue_deploy {
             helm_install "$1" "${ROOT_DIR}/test/e2e/config/certmanager/values.yaml" "${ROOT_DIR}/test/e2e/config/certmanager"
         else
             deploy_with_certmanager "$1"
-        fi
-    elif [[ -n ${DRA_EXAMPLE_DRIVER_VERSION:-} ]]; then
-        if [[ ${E2E_TARGET_FOLDER:-} == "dra/counter" ]]; then
-            build_and_apply_kueue_manifests "$1" "${ROOT_DIR}/test/e2e/config/dra/counter"
-        elif [[ ${E2E_TARGET_FOLDER:-} == "dra/capacity" ]]; then
-            build_and_apply_kueue_manifests "$1" "${ROOT_DIR}/test/e2e/config/dra/capacity"
-        else
-            build_and_apply_kueue_manifests "$1" "${ROOT_DIR}/test/e2e/config/dra/whole-device"
         fi
     elif [ "$E2E_USE_HELM" == 'true' ]; then
         helm_install "$1" "${ROOT_DIR}/test/e2e/config/default/values.yaml" "${ROOT_DIR}/test/e2e/config/${E2E_CONFIG_FOLDER:-default}"
@@ -1620,6 +1616,9 @@ function install_dra_example_driver {
     local -a extra_helm_args=()
     if [[ -n ${DRA_GPU_PARTITIONS:-} ]]; then
         extra_helm_args+=(--set "kubeletPlugin.gpuPartitions=${DRA_GPU_PARTITIONS}")
+    fi
+    if [[ -n ${DRA_GPU_NUM_DEVICES:-} ]]; then
+        extra_helm_args+=(--set "kubeletPlugin.numDevices=${DRA_GPU_NUM_DEVICES}")
     fi
     if [[ "${DRA_GPU_ALLOW_MULTIPLE_ALLOCATIONS:-}" == "true" ]]; then
         extra_helm_args+=(--set "gpuAllowMultipleAllocations=true")

@@ -149,6 +149,7 @@ verify-checks: \
 	verify-merge-unit-coverage \
 	verify-fetch-prow-merged-coverage \
 	verify-image-build-test \
+	verify-issue-assignee-cap-test \
 	verify-shell-lint \
 	verify-helm-verify \
 	verify-helm-unit-test \
@@ -282,6 +283,7 @@ endef
 
 define _helm_unit_test_recipe
 HELM_PLUGINS=$(BIN_DIR)/helm-plugins $(HELM) unittest charts/kueue --strict --debug
+cd $(PROJECT_DIR)/test/helm && $(GO_CMD) test -count=1 ./...
 endef
 
 define _npm_depcheck_recipe
@@ -309,6 +311,7 @@ endef
 # Validates skills against https://agentskills.io/specification
 define _skills_lint_recipe
 mkdir -p $(ARTIFACTS)
+$(CONTAINER_ENGINE) image inspect $(SKILLSAW_IMAGE) >/dev/null 2>&1 || $(NETWORK_RETRY) -- $(CONTAINER_ENGINE) pull $(SKILLSAW_IMAGE)
 $(CONTAINER_ENGINE) run --rm $(CONTAINER_USERNS_OPTS) --user "$(shell id -u):$(shell id -g)" $(CONTAINER_SECURITY_OPTS) -v $(PROJECT_DIR):/workspace$(VOLUME_FLAGS) -v $(ARTIFACTS):/out$(VOLUME_FLAGS) $(SKILLSAW_IMAGE) -q --config /workspace/cmd/experimental/skills/.skillsaw.yaml --output /out/skillsaw-summary.html
 endef
 
@@ -427,12 +430,16 @@ verify-ci-tools: ## Validate tool installation without network or containers.
 verify-image-build-test: ## Validate image builder lifetime and platform coverage without Docker.
 	python3 $(PROJECT_DIR)/hack/testing/image-build_test.py
 
+.PHONY: verify-issue-assignee-cap-test
+verify-issue-assignee-cap-test: ## Validate issue assignee cap logic without network.
+	python3 $(PROJECT_DIR)/hack/testing/issue_assignee_cap_test.py
+
 .PHONY: verify-helm-verify
 verify-helm-verify: verify-tree-prereqs helm ## Helm verification after generation
 	$(_helm_verify_recipe)
 
 .PHONY: verify-helm-unit-test
-verify-helm-unit-test: verify-tree-prereqs helm helm-unittest-plugin ## Helm unit tests after generation
+verify-helm-unit-test: verify-tree-prereqs helm yq helm-unittest-plugin ## Helm unit tests after generation
 	$(_helm_unit_test_recipe)
 
 .PHONY: verify-npm-depcheck
@@ -523,7 +530,7 @@ helm-verify: helm helm-lint ## Validate Helm chart rendering with various config
 	$(_helm_verify_recipe)
 
 .PHONY: helm-unit-test
-helm-unit-test: helm helm-unittest-plugin ## Run Helm unit tests for the kueue chart.
+helm-unit-test: helm yq helm-unittest-plugin ## Run Helm unit tests for the kueue chart.
 	$(_helm_unit_test_recipe)
 
 .PHONY: npm-depcheck

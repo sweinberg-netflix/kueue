@@ -49,9 +49,9 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
-	"sigs.k8s.io/kueue/pkg/resources"
 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -59,8 +59,6 @@ import (
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltasranks "sigs.k8s.io/kueue/pkg/util/tas/ranks"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -132,7 +130,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 	if err != nil || active == nil {
 		return reconcile.Result{}, err
 	}
-	if !shouldUngate(active) || workloadevict.IsEvicted(active) {
+	if !shouldUngate(active) || workload.IsEvicted(active) {
 		return reconcile.Result{}, nil
 	}
 
@@ -189,8 +187,8 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 		})
 		if e != nil {
 			r.expectationsStore.ObservedUID(log, sliceKey, pod.UID)
-			log.Error(e, "Failed to ungate elastic pod", "pod", klog.KObj(pod))
-			errs[i] = fmt.Errorf("ungating elastic pod %s: %w", klog.KObj(pod), e)
+			e = fmt.Errorf("ungating elastic pod %s: %w", klog.KObj(pod), e)
+			errs[i] = utillogging.ErrorWithValues(e, "pod", klog.KObj(pod))
 			return nil
 		}
 		if !ungated {
@@ -363,7 +361,10 @@ func (r *elasticJobUngater) releaseReclaimedQuota(ctx context.Context, wl *kueue
 		updated := false
 		for i := range wl.Status.Admission.PodSetAssignments {
 			psa := &wl.Status.Admission.PodSetAssignments[i]
-			if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
+			// The topology ungater releases a PodSet with a topology assignment together with
+			// the domains of the Pods that left.
+			if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil ||
+				psa.TopologyAssignment != nil && features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) {
 				continue
 			}
 			target := *psa.PartialPreemption.RetainedCount
@@ -374,12 +375,7 @@ func (r *elasticJobUngater) releaseReclaimedQuota(ctx context.Context, wl *kueue
 			if newCount >= admitCount {
 				continue
 			}
-			// Scale resourceUsage in proportion to the count so count and usage stay consistent.
-			req := resources.NewRequestsFromResourceList(psa.ResourceUsage)
-			req.Divide(int64(admitCount))
-			req.Mul(int64(newCount))
-			psa.ResourceUsage = req.ToResourceList(resources.NewResourceFormatter())
-			psa.Count = new(newCount)
+			workload.ReleasePodSetQuota(psa, newCount)
 			updated = true
 		}
 		return updated, nil
@@ -464,7 +460,7 @@ func (r *elasticJobUngater) Update(e event.TypedUpdateEvent[*kueue.Workload]) bo
 
 func shouldUngate(wl *kueue.Workload) bool {
 	return workloadslicing.IsElasticWorkload(wl) &&
-		!workloadfinish.IsFinished(wl) &&
+		!workload.IsFinished(wl) &&
 		workload.IsAdmitted(wl)
 }
 

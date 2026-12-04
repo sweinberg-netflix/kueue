@@ -675,14 +675,14 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			pods:      executorPods(corev1.PodSucceeded, 1, 2),
 			wantCount: 1,
 		},
-		"elastic, partial scale-up: minCount is minExecutors": {
+		"elastic, partial scale-up: minCount is the executor count": {
 			sparkApp:     partialSparkApp.Clone().Obj(),
 			pods:         partialExecutorPods,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
 			wantCount:    3,
-			wantMinCount: new(int32(1)),
+			wantMinCount: new(int32(3)),
 		},
-		"elastic, partial scale-up, dynamic allocation in sparkConf: minCount is minExecutors": {
+		"elastic, partial scale-up, dynamic allocation in sparkConf: minCount is the executor count": {
 			sparkApp: partialSparkApp.Clone().
 				DynamicAllocation(nil).
 				SparkConf("spark.dynamicAllocation.enabled", "true").
@@ -692,18 +692,18 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			pods:         partialExecutorPods,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
 			wantCount:    3,
-			wantMinCount: new(int32(2)),
+			wantMinCount: new(int32(3)),
 		},
-		"elastic, partial scale-up without minExecutors: minCount is 0": {
+		"elastic, partial scale-up without minExecutors: minCount is the executor count": {
 			sparkApp: partialSparkApp.Clone().
 				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MaxExecutors: new(int32(4))}).
 				Obj(),
 			pods:         partialExecutorPods,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
 			wantCount:    3,
-			wantMinCount: new(int32(0)),
+			wantMinCount: new(int32(3)),
 		},
-		"elastic, partial scale-up, minExecutors above maxExecutors: count stays at minCount": {
+		"elastic, partial scale-up, minExecutors above maxExecutors: minCount is the executor count": {
 			sparkApp: partialSparkApp.Clone().
 				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MinExecutors: new(int32(3)), MaxExecutors: new(int32(2))}).
 				Obj(),
@@ -712,7 +712,7 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			wantCount:    3,
 			wantMinCount: new(int32(3)),
 		},
-		"elastic, partial scale-up, completed: count stays at minCount": {
+		"elastic, partial scale-up, completed: minCount follows the count": {
 			sparkApp: partialSparkApp.Clone().
 				AppState(sparkappv1beta2.ApplicationStateCompleted).
 				Obj(),
@@ -1217,6 +1217,19 @@ func TestRestorePodSetsInfo(t *testing.T) {
 		ExecutorTemplate(emptyExecutorPodTemplateSpec.DeepCopy()).
 		ExecutorInstances(2).
 		Obj()
+	tolerationWithSeconds := corev1.Toleration{
+		Key:               corev1.TaintNodeNotReady,
+		Operator:          corev1.TolerationOpExists,
+		Effect:            corev1.TaintEffectNoExecute,
+		TolerationSeconds: new(int64(300)),
+	}
+	sparkAppWithTolerationSeconds := testSparkApp.Clone().
+		DriverTolerations([]corev1.Toleration{*tolerationWithSeconds.DeepCopy()}).
+		DriverTemplate(emptyDriverPodTemplateSpec.DeepCopy()).
+		ExecutorTolerations([]corev1.Toleration{*tolerationWithSeconds.DeepCopy()}).
+		ExecutorTemplate(emptyExecutorPodTemplateSpec.DeepCopy()).
+		ExecutorInstances(3).
+		Obj()
 
 	cases := map[string]struct {
 		sparkApp     *sparkappv1beta2.SparkApplication
@@ -1224,6 +1237,25 @@ func TestRestorePodSetsInfo(t *testing.T) {
 		wantSparkApp *sparkappv1beta2.SparkApplication
 		wantChanged  bool
 	}{
+		"should not report a change for equal tolerations that set tolerationSeconds": {
+			// The PodSet info holds its own copies of the tolerations, so their
+			// tolerationSeconds pointers differ from the SparkApplication's while
+			// the values are the same.
+			sparkApp: sparkAppWithTolerationSeconds.DeepCopy(),
+			podsetsInfo: []podset.PodSetInfo{
+				{
+					Name:        driverPodSetName,
+					Tolerations: []corev1.Toleration{*tolerationWithSeconds.DeepCopy()},
+				},
+				{
+					Name:        executorPodSetName,
+					Tolerations: []corev1.Toleration{*tolerationWithSeconds.DeepCopy()},
+					Count:       3,
+				},
+			},
+			wantSparkApp: sparkAppWithTolerationSeconds.DeepCopy(),
+			wantChanged:  false,
+		},
 		"should restore PodSet info to the SparkApplication": {
 			sparkApp: testSparkApp.DeepCopy(),
 			podsetsInfo: []podset.PodSetInfo{

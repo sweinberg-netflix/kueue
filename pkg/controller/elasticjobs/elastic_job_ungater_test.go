@@ -417,6 +417,111 @@ func TestReconcile(t *testing.T) {
 					Obj(),
 			},
 		},
+		"ranks: respect PodIndexOffsetAnnotation for grouped PodSets": {
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl", "ns").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					ControllerReference(rayClusterGVK, "ray", "ray-uid").
+					PodSets(
+						*utiltestingapi.MakePodSet(headPodSet, 1).Request(corev1.ResourceCPU, "1").
+							UnconstrainedTopologyRequest().PodSetGroup("group").Obj(),
+						*utiltestingapi.MakePodSet(workersPodSet, 2).Request(corev1.ResourceCPU, "1").
+							UnconstrainedTopologyRequest().PodSetGroup("group").
+							PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj(),
+					).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("cq").
+							PodSets(
+								utiltestingapi.MakePodSetAssignment(headPodSet).
+									Assignment(corev1.ResourceCPU, "flavor", "1").
+									Obj(),
+								utiltestingapi.MakePodSetAssignment(workersPodSet).
+									Assignment(corev1.ResourceCPU, "flavor", "2").
+									Count(1).
+									Obj(),
+							).
+							Obj(), now,
+					).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			// Both PodSets belong to "group", so PodSetRankOffsets computes offset 1 for workers (after head).
+			// Worker pods carry PodIndexOffsetAnnotation "0", overriding that group offset.
+			// Without the override, completion index 0 would produce rank 0 - 1 = -1 (out-of-bounds error),
+			// falling back to name order and ungating worker-a (index 1) instead of worker-b (index 0).
+			pods: []corev1.Pod{
+				*makeElasticPodForPodSet("worker-a", workersPodSet).
+					Annotation(kueue.PodIndexOffsetAnnotation, "0").
+					Label(batchv1.JobCompletionIndexAnnotation, "1").
+					Gate(kueue.ElasticJobSchedulingGate).
+					Obj(),
+				*makeElasticPodForPodSet("worker-b", workersPodSet).
+					Annotation(kueue.PodIndexOffsetAnnotation, "0").
+					Label(batchv1.JobCompletionIndexAnnotation, "0").
+					Gate(kueue.ElasticJobSchedulingGate).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*makeElasticPodForPodSet("worker-a", workersPodSet).
+					Annotation(kueue.PodIndexOffsetAnnotation, "0").
+					Label(batchv1.JobCompletionIndexAnnotation, "1").
+					Gate(kueue.ElasticJobSchedulingGate).
+					Obj(),
+				*makeElasticPodForPodSet("worker-b", workersPodSet).
+					Annotation(kueue.PodIndexOffsetAnnotation, "0").
+					Label(batchv1.JobCompletionIndexAnnotation, "0").
+					Obj(),
+			},
+		},
+		"ranks: fall back to name ordering when PodIndexOffsetAnnotation is invalid": {
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl", "ns").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					ControllerReference(rayClusterGVK, "ray", "ray-uid").
+					PodSets(
+						*utiltestingapi.MakePodSet(workersPodSet, 2).Request(corev1.ResourceCPU, "1").
+							UnconstrainedTopologyRequest().
+							PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj(),
+					).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("cq").
+							PodSets(
+								utiltestingapi.MakePodSetAssignment(workersPodSet).
+									Assignment(corev1.ResourceCPU, "flavor", "2").
+									Count(1).
+									Obj(),
+							).
+							Obj(), now,
+					).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			pods: []corev1.Pod{
+				*makeElasticPodForPodSet("worker-a", workersPodSet).
+					Annotation(kueue.PodIndexOffsetAnnotation, "invalid").
+					Label(batchv1.JobCompletionIndexAnnotation, "1").
+					Gate(kueue.ElasticJobSchedulingGate).
+					Obj(),
+				*makeElasticPodForPodSet("worker-b", workersPodSet).
+					Annotation(kueue.PodIndexOffsetAnnotation, "invalid").
+					Label(batchv1.JobCompletionIndexAnnotation, "0").
+					Gate(kueue.ElasticJobSchedulingGate).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*makeElasticPodForPodSet("worker-a", workersPodSet).
+					Annotation(kueue.PodIndexOffsetAnnotation, "invalid").
+					Label(batchv1.JobCompletionIndexAnnotation, "1").
+					Obj(),
+				*makeElasticPodForPodSet("worker-b", workersPodSet).
+					Annotation(kueue.PodIndexOffsetAnnotation, "invalid").
+					Label(batchv1.JobCompletionIndexAnnotation, "0").
+					Gate(kueue.ElasticJobSchedulingGate).
+					Obj(),
+			},
+		},
 		"ungate pods independently per podset": {
 			workloads: []kueue.Workload{
 				*makeAdmittedTwoPodSetWorkload(now),
@@ -1735,6 +1840,8 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
 	cases := map[string]struct {
 		target            int32
 		ungatedPods       int
+		topology          bool
+		elasticTAS        bool
 		wantAdmittedCount int32
 	}{
 		"live pods exceed the admitted count":          {target: 2, ungatedPods: 6, wantAdmittedCount: 5},
@@ -1742,12 +1849,24 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
 		"partial drain lowers the admitted count":      {target: 2, ungatedPods: 3, wantAdmittedCount: 3},
 		"drained to target lowers count to the target": {target: 2, ungatedPods: 2, wantAdmittedCount: 2},
 		"live pods drop below the target":              {target: 2, ungatedPods: 1, wantAdmittedCount: 2},
+		// The topology ungater releases the quota together with the domains.
+		"leaves a PodSet with a topology assignment to the topology ungater": {
+			target: 2, ungatedPods: 2, topology: true, elasticTAS: true, wantAdmittedCount: 5,
+		},
+		"releases a PodSet with a topology assignment without ElasticJobsViaWorkloadSlicesWithTAS": {
+			target: 2, ungatedPods: 2, topology: true, wantAdmittedCount: 2,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, tc.elasticTAS)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			wl := makeWorkload(tc.target)
+			if tc.topology {
+				wl.Status.Admission.PodSetAssignments[0].TopologyAssignment = utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"node"}, specCount).Obj()).Obj()
+			}
 			pods := makeUngatedPods(tc.ungatedPods)
 
 			clientBuilder := utiltesting.NewClientBuilder().
