@@ -17,7 +17,6 @@ limitations under the License.
 package workload
 
 import (
-	"slices"
 	"time"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -91,11 +90,10 @@ func hasReachedPodsReady(wl *kueue.Workload) bool {
 
 // canShrinkTopology reports whether partial preemption can shrink a PodSet with a topology
 // assignment. The topology ungater releases the domains of the Pods that leave, as it does for
-// an elastic scale-down, but not for Pods placed in slices.
+// an elastic scale-down. The shrink simulation keeps the first Pods of the assignment, but the
+// ungater keeps whole slices, so a PodSet with slices of more than one Pod is evicted whole.
 func canShrinkTopology(ps *kueue.PodSet) bool {
-	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) &&
-		!slices.ContainsFunc(tas.PodSetSliceRequiredTopologyConstraints(ps.TopologyRequest),
-			func(c kueue.PodsetSliceRequiredTopologyConstraint) bool { return c.Size > 1 })
+	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && !tas.HasMultiPodSlices(ps.TopologyRequest)
 }
 
 // ReleasePodSetQuota lowers the admitted count of psa to count and scales its resource usage

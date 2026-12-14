@@ -404,7 +404,7 @@ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *
 	sliceSize := utiltas.OutermostSliceSize(psReq)
 	// A slice PodSet keeps whole slices, so it rounds the count up to the slice size.
 	// An unset slice size (0) is treated as unsliced.
-	sliced := count > 0 && sliceSize > 1
+	sliced := count > 0 && utiltas.HasMultiPodSlices(psReq)
 	keep := count
 	if sliced {
 		keep = (count + sliceSize - 1) / sliceSize * sliceSize
